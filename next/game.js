@@ -54,7 +54,35 @@ var $ = function (id) { return document.getElementById(id); };
 function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 function shuffle(a, rng) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor(rng() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 function range(n) { var r = []; for (var i = 0; i < n; i++) r.push(i); return r; }
-function store(k, v) { try { if (v === undefined) { var s = localStorage.getItem(k); return s ? JSON.parse(s) : null; } localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } return null; }
+function store(k, v) { try { if (v === undefined) { var s = localStorage.getItem(k); return s ? JSON.parse(s) : null; } if (SAVE.frozen) return null; localStorage.setItem(k, JSON.stringify(v)); if (SAVEKEYS.indexOf(k) >= 0) backupSoon(); } catch (e) { } return null; }
+// ---------- auto save ----------
+// Everything is saved after every move. The phone app also keeps a second copy in the phone's own app storage
+// (Capacitor Preferences), because a phone may clear a web page's storage or lose its last seconds when the app is closed.
+// SAVE.at counts the saves: at start the copy with the higher number wins.
+var SAVEKEYS = ['dw_prog', 'dw_cur', 'dw_boards'];
+var SAVE = { at: +(store('dw_at') || 0), ready: false, timer: 0, prefs: null };
+try { if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) SAVE.prefs = window.Capacitor.Plugins.Preferences || null; } catch (e) { }
+function backupNow() {
+  clearTimeout(SAVE.timer); SAVE.timer = 0;
+  if (!SAVE.prefs || !SAVE.ready) return;
+  var o = { at: SAVE.at }; SAVEKEYS.forEach(function (k) { o[k] = store(k); });
+  try { SAVE.prefs.set({ key: 'dw_save', value: JSON.stringify(o) }).catch(function () { }); } catch (e) { }
+}
+function backupSoon() { SAVE.at++; store('dw_at', SAVE.at); if (SAVE.prefs && !SAVE.timer) SAVE.timer = setTimeout(backupNow, 250); }
+(function () { // nothing is written to the second copy before it has been read, so a fresh start can never overwrite it
+  if (!SAVE.prefs) return;
+  var at0 = SAVE.at, go = function () { SAVE.ready = true; backupNow(); };
+  try {
+    SAVE.prefs.get({ key: 'dw_save' }).then(function (r) {
+      var o = null; try { o = JSON.parse(r && r.value); } catch (e) { }
+      if (!o || !o.dw_prog || !(o.at > at0)) return go();
+      SAVEKEYS.forEach(function (k) { store(k, o[k] === undefined ? null : o[k]); });
+      SAVE.at = o.at; store('dw_at', o.at);
+      if (+(store('dw_at') || 0) !== o.at) return go(); // storage is blocked: never reload in a loop
+      SAVE.frozen = true; location.reload(); // frozen: leaving this page must not save its fresh level 1 over the restored copy
+    }).catch(go);
+  } catch (e) { go(); }
+})();
 function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
 function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
 function dstr(d) { d = d || new Date(); return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2); }
@@ -194,7 +222,28 @@ function newState(lv, daily) {
 }
 function snap() { return JSON.stringify({ c: S.cols, s: S.slots, m: S.moves }); }
 function pushHist() { hist.push(snap()); if (hist.length > 400) hist.shift(); }
-function persistCur() { if (!S || S.won) return; store('dw_cur', { mode: S.mode, n: S.lv.n, seed: S.lv.seed, daily: S.daily, cols: S.cols, slots: S.slots, misses: S.misses, moves: S.moves, hints: S.hints, t0: S.t0, style: S.style, gsel: S.gsel, gfound: S.gfound, gorder: S.gorder, doneOrder: S.doneOrder }); }
+// the board in play; the level's own cards are saved too, so an app update that changes the word lists cannot spoil it
+function board() {
+  return { lv: S.lv, mode: S.mode, n: S.lv.n, seed: S.lv.seed, daily: S.daily, cols: S.cols, slots: S.slots, misses: S.misses, moves: S.moves, hints: S.hints, secs: Date.now() - S.t0,
+    style: S.style, gsel: S.gsel, gfound: S.gfound, gorder: S.gorder, doneOrder: S.doneOrder, hist: hist.slice(-40) };
+}
+function persistCur() { if (!S || S.won) return; store('dw_cur', board()); }
+// boards left half-played when you go to another mode or the Daily deck, one for each
+function boards() { return store('dw_boards') || {}; }
+function boardKey(mode, daily) { return daily ? 'daily' : mode; }
+function setBoard(k, b) { var B = boards(); if (!b && !B[k]) return; if (b) B[k] = b; else delete B[k]; store('dw_boards', B); }
+function loadBoard(b) {
+  var lv = b.lv || makeLevel(b.n, b.seed, b.daily ? DCFG : null, b.mode || 'words'), left = 0;
+  b.cols.forEach(function (c) { left += c.length; }); b.slots.forEach(function (s) { left += s.ids.length; });
+  if (left !== lv.cards.length || b.slots.length !== lv.cats.length) throw new Error('saved board does not match its level');
+  var st = newState(lv, b.daily);
+  st.cols = b.cols; st.slots = b.slots; st.misses = b.misses; st.moves = b.moves; st.hints = b.hints;
+  if (b.secs !== undefined) st.t0 = Date.now() - b.secs; // time away from the game does not count
+  st.style = b.style || 'solitaire'; if (b.gorder) { st.gsel = b.gsel || []; st.gfound = b.gfound || []; st.gorder = b.gorder; } st.doneOrder = b.doneOrder || [];
+  S = st; hist = b.hist || [];
+}
+// after a replay of an old level, go back to where you really are: the level after your highest one
+function nextUp(mode) { return Object.keys(P.sm[mode]).reduce(function (a, k) { return Math.max(a, +k); }, 0) + 1; }
 
 function visibleModes() { return MORDER.filter(function (m) { return !(m === 'bible' && P.hideBible); }); }
 function dailyMode() { var d = new Date(); var k = Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 864e5); var L = MORDER.filter(function (m) { return m !== 'bible'; }); return L[k % L.length]; }
@@ -207,7 +256,11 @@ function startLevel(n, opts) {
   var seed = opts.seed || (n * 7919 + 13 + MORDER.indexOf(mode) * 100003);
   var lv = makeLevel(n, seed, opts.cfg, mode);
   document.querySelectorAll('.ghost,.drag-ghost').forEach(function (e) { e.remove(); });
+  var bk = boardKey(mode, opts.daily);
+  if (S && !S.won && S.moves > 0 && boardKey(S.mode, S.daily) !== bk) setBoard(boardKey(S.mode, S.daily), board());
+  var kept = opts.resume && boards()[bk]; setBoard(bk, null);
   S = newState(lv, opts.daily); hist = [];
+  if (kept && kept.n === n && kept.seed === seed && kept.style === S.style) try { loadBoard(kept); toast('Back where you left off'); } catch (e) { }
   if (!opts.daily) { P.mode = mode; P.curs[mode] = n; saveP(); }
   log('level_start', { n: n, daily: !!opts.daily });
   persistCur(); closeModal(); render();
@@ -332,7 +385,7 @@ function win() {
   var stars = S.misses <= allowed ? 3 : S.misses <= allowed * 2 ? 2 : 1;
   S.stars = stars;
   var sm = P.sm[S.mode], key = String(S.lv.n);
-  if (!S.daily) { sm[key] = Math.max(sm[key] || 0, stars); P.curs[S.mode] = S.lv.n + 1; ADS.sinceAd++; }
+  if (!S.daily) { sm[key] = Math.max(sm[key] || 0, stars); P.curs[S.mode] = nextUp(S.mode); ADS.sinceAd++; }
   var today = dstr();
   if (S.daily && P.daily.date !== today) {
     P.daily = { date: today, stars: stars, mode: S.mode };
@@ -646,6 +699,13 @@ var FREEMODES = { words: 1, colors: 1, nums: 1 }, FREELEVELS = 20;
 var NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
 // STORE_LIVE (the phone app from the stores): no free test unlocks, no test hooks, no tester questions
 var STORE_LIVE = NATIVE;
+// NOSTORE: a phone app with no store connected yet (iPhone 1.0, before the App Store purchases exist; Launch HQ 2026-10-30).
+// Nothing for sale is shown at all: no Shop, no prices, no buy or restore buttons. Paid modes simply have their 20 free
+// levels, and only the free theme looks are listed. The shop arrives with the store key in an update.
+var NOSTORE = (NATIVE && !window.ABStore) || (!NATIVE && /[?&]nostore=1/.test(location.search)); // ?nostore=1 on the web test: store pictures of that version
+function maxLv(m) { return NOSTORE && !FREEMODES[m] && !hasModes() ? FREELEVELS : 100; }
+// the cloud build writes its build number into APP_BUILD (android-build.yml / ios-testflight.yml), so bug reports say which build
+var APP_BUILD = '__BUILD__', APP_VER = '1.0 (' + (/^\d+$/.test(APP_BUILD) ? APP_BUILD : NATIVE ? 'dev' : 'web') + ')';
 var SUPPORT_URL = 'https://games.kelbrasolutions.net/alikeberry/support.html', PRIVACY_URL = 'https://games.kelbrasolutions.net/alikeberry/privacy.html';
 var SHOP = { prices: {}, busy: false, after: null };
 function owns(id) { return !!(P.own && P.own[id]); }
@@ -688,6 +748,7 @@ function bought(id) {
   if (a && a.mode && !levelLocked(a.mode, a.n)) return startLevel(a.n, { mode: a.mode });
   if (a && a.pack && hasPack(a.pack)) { P.theme.pack = a.pack; P.theme.hol = 'none'; saveP(); applyTheme(); return themes(); }
   if (a && a.k) { var it = TH[a.k].items.filter(function (x) { return x[0] === a.v; })[0]; if (it && hasTheme(a.k, it)) { P.theme[a.k] = a.v; saveP(); applyTheme(); } return themes(); }
+  if (a && a.shop) return shop();
   menu();
 }
 function restorePurchases() {
@@ -732,7 +793,7 @@ function moreHints() {
   log('adhint_tap');
   if (hasAdFree() || !window.ABAds) { S.hints += 3; toast('Here are 3 more hints!'); render(); return; }
   modal('<h2>Out of hints</h2><p class="sub">Watch a short ad to get 3 more hints for this puzzle? Every new level also gives you 3 hints.</p><div class="grid1">' +
-    '<button class="pri" data-act="watchhint">Watch an ad: 3 hints</button><button data-act="resume">No thanks</button><button class="lnk" data-act="remove">Remove ads</button></div>');
+    '<button class="pri" data-act="watchhint">Watch an ad: 3 hints</button><button data-act="resume">No thanks</button>' + (NOSTORE ? '' : '<button class="lnk" data-act="remove">Remove ads</button>') + '</div>');
 }
 function watchHint() {
   closeModal(); log('ad_reward_start');
@@ -742,6 +803,11 @@ function watchHint() {
 }
 function lockModes(m, n) {
   log('lock_modes', { n: n });
+  if (NOSTORE) {
+    modal('<div class="mt lockic">' + MICON[m] + '</div><h2>All ' + FREELEVELS + ' levels done!</h2><p class="sub">You have played every ' + MODES[m].name + ' level. Try another mode, or the Daily deck.</p>' +
+      '<div class="grid1"><button class="pri" data-act="modes">Choose a mode</button></div>');
+    return;
+  }
   SHOP.after = { mode: m, n: n };
   var paid = MORDER.filter(function (x) { return !FREEMODES[x]; }).length;
   modal('<div class="mt lockic">' + MICON[m] + '</div><h2>Keep going in ' + MODES[m].name + '?</h2>' +
@@ -752,6 +818,7 @@ function lockModes(m, n) {
 }
 function lockPack(p) {
   log('lock_pack', { v: p.id });
+  if (NOSTORE) return themes();
   SHOP.after = { pack: p.id };
   modal('<div class="pkbig" style="background-image:url(packs/' + p.id + '.webp)"></div><h2>' + esc(p.name) + '</h2><p class="sub">🔊 ' + esc(p.blurb) + '. A painted scene, matching cards and moving details.</p><div class="grid1">' +
     buyBtn('theme_' + p.id, 'Get ' + p.name, '', 1) + buyBtn('themes_all', 'Every Theme', 'All four paid packs, plus every background, color, card and season') +
@@ -759,12 +826,36 @@ function lockPack(p) {
 }
 function lockTheme(k, it) {
   log('lock_theme', { k: k, v: it[0] });
+  if (NOSTORE) return themes();
   SHOP.after = { k: k, v: it[0] };
   modal('<h2>' + esc(it[1]) + '</h2><p class="sub">Every background, color, card style and season, plus the four paid theme packs (Beach Day, Cozy Cabin, Rainy Day, Starry Night), with one purchase.</p><div class="grid1">' +
     buyBtn('themes_all', 'Every Theme', '', 1) + '<button data-act="themes">Not now</button>' + RESTLNK + '</div>');
 }
+// one place that lists everything for sale (David 2026-10-27: "There needs to be a buy menu"). Opens only when the player taps Shop.
+function shop() {
+  log('shop_open');
+  if (NOSTORE) return menu();
+  SHOP.after = { shop: 1 };
+  var packOwned = function (id) { return owns('themes_all') || owns('theme_' + id); };
+  function row(id, title, note, have, img) {
+    return '<div class="shoprow">' + (img ? '<i class="shopimg" style="background-image:url(packs/' + img + '.webp)"></i>' : '') +
+      '<span class="shoptx"><b>' + esc(title) + '</b><small>' + note + '</small></span>' +
+      (have ? '<span class="owned">✓ Owned</span>' : '<button class="pri shopbuy" data-act="buy" data-v="' + id + '">' + esc(price(id)) + '</button>') + '</div>';
+  }
+  var paid = MORDER.filter(function (x) { return !FREEMODES[x]; }).length;
+  modal('<h2>Shop</h2><p class="sub">One-time purchases. No subscriptions.</p>' +
+    '<div class="tsec"><h3>Ads and levels</h3>' +
+    row('remove_ads', 'Remove Ads', 'No ads ever, and extra hints are free', hasAdFree()) +
+    row('all_modes', 'All Modes', 'Levels 21 to 100 in all ' + paid + ' other modes', hasModes()) +
+    row('bundle', 'Ad-free + All Modes', 'Both of the above, best value', hasAdFree() && hasModes()) + '</div>' +
+    '<div class="tsec"><h3>Theme packs</h3>' +
+    PACKS.filter(function (p) { return !p.free; }).map(function (p) { return row('theme_' + p.id, p.name, esc(p.blurb), packOwned(p.id), p.id); }).join('') +
+    row('themes_all', 'Every Theme', 'All four packs, plus every background, color, card and season', owns('themes_all')) + '</div>' +
+    '<div class="grid1">' + RESTLNK + '<button data-act="credits">Credits &amp; licences</button><button data-act="menu">Back</button></div>');
+}
 function removeAds() {
   log('removeads_tap');
+  if (NOSTORE) return menu();
   modal('<h2>Remove ads</h2><p class="sub">Ads never show in the middle of a puzzle. One purchase removes them for good, including the "Watch an ad" offers: extra hints are simply free.</p><div class="grid1">' +
     buyBtn('remove_ads', 'Remove Ads', '', 1) + (hasModes() ? '' : buyBtn('bundle', 'Ad-free + All Modes', 'Also unlocks every level in every mode')) +
     '<button data-act="menu">Not now</button>' + RESTLNK + '</div>');
@@ -937,9 +1028,9 @@ function themes() {
   var auto = P.theme.auto !== false, h = '<h2>Themes</h2><p class="sub">Make the game your own. Holiday looks switch on by themselves.</p>';
   h += '<div class="tsec"><h3>Theme packs</h3><p class="tnote">A painted scene, matching cards, moving details and calm sounds.</p><div class="pkgrid">' +
     '<button class="pk' + (P.theme.pack === 'none' ? ' sel' : '') + ' pknone" data-act="pack" data-v="none"><b>No pack</b></button>' +
-    PACKS.map(function (p) { return '<button class="pk' + (P.theme.pack === p.id ? ' sel' : '') + '" data-act="pack" data-v="' + p.id + '" style="background-image:linear-gradient(transparent 35%,rgba(0,0,0,.62)),url(packs/' + p.id + '.webp)"><span class="pkt">' + (p.free ? 'Free' : hasPack(p.id) ? 'Yours' : '🔒 ' + esc(price('theme_' + p.id))) + '</span><b>' + esc(p.name) + '</b><small>\uD83D\uDD0A ' + esc(p.blurb) + '</small></button>'; }).join('') + '</div></div>';
+    PACKS.filter(function (p) { return !NOSTORE || hasPack(p.id); }).map(function (p) { return '<button class="pk' + (P.theme.pack === p.id ? ' sel' : '') + '" data-act="pack" data-v="' + p.id + '" style="background-image:linear-gradient(transparent 35%,rgba(0,0,0,.62)),url(packs/' + p.id + '.webp)"><span class="pkt">' + (p.free ? 'Free' : hasPack(p.id) ? 'Yours' : '🔒 ' + esc(price('theme_' + p.id))) + '</span><b>' + esc(p.name) + '</b><small>\uD83D\uDD0A ' + esc(p.blurb) + '</small></button>'; }).join('') + '</div></div>';
   Object.keys(TH).forEach(function (k) {
-    h += '<div class="tsec"><h3>' + TH[k].label + '</h3><div class="tgrid">' + TH[k].items.map(function (it) { return themeChip(k, it); }).join('') + '</div>' +
+    h += '<div class="tsec"><h3>' + TH[k].label + '</h3><div class="tgrid">' + TH[k].items.filter(function (it) { return !NOSTORE || hasTheme(k, it); }).map(function (it) { return themeChip(k, it); }).join('') + '</div>' +
       (k === 'hol' ? '<button class="tauto" data-act="holauto">Switch on by itself during each holiday: <b>' + (auto ? 'On' : 'Off') + '</b></button>' : '') + '</div>';
   });
   modal(h + '<div class="row"><button class="pri" data-act="resume">Done</button><button data-act="themereset">Reset</button></div>');
@@ -993,21 +1084,21 @@ function menu() {
     '<button data-act="how">How to play</button>' +
     '<button data-act="settings">Settings</button>' +
     '<button data-act="stats">My stats</button>' +
-    (hasAdFree() ? '' : '<button data-act="remove">Remove ads · ' + esc(price('remove_ads')) + '</button>') +
-    '<button data-act="restore">Restore purchases</button></div>');
+    (NOSTORE ? '' : '<button class="mt" data-act="shop"><span class="mi w" style="background:linear-gradient(145deg,#f6b73c,#ff6b4a)">🛍️</span><span><b>Shop</b><small>Remove ads, more levels, theme packs</small></span></button>' +
+    '<button data-act="restore">Restore purchases</button>') + '</div>');
 }
 function modes() {
   var h = '<h2>Choose a mode</h2><div class="grid1">', cm = S ? S.mode : P.mode;
   visibleModes().forEach(function (m) {
     var n = Object.keys(P.sm[m]).length;
-    h += '<button class="mt' + (m === cm ? ' sel' : '') + '" data-act="mode" data-m="' + m + '">' + MICON[m] + '<span style="flex:1"><b>' + MODES[m].name + '</b><small>' + MODES[m].blurb + '</small><span class="bar2"><i style="width:' + Math.min(100, n) + '%"></i></span><small>' + n + ' of 100 levels done' + (FREEMODES[m] ? ' · free' : hasModes() ? '' : ' · ' + FREELEVELS + ' free') + '</small></span></button>';
+    h += '<button class="mt' + (m === cm ? ' sel' : '') + '" data-act="mode" data-m="' + m + '">' + MICON[m] + '<span style="flex:1"><b>' + MODES[m].name + '</b><small>' + MODES[m].blurb + '</small><span class="bar2"><i style="width:' + Math.min(100, n * 100 / maxLv(m)) + '%"></i></span><small>' + Math.min(n, maxLv(m)) + ' of ' + maxLv(m) + ' levels done' + (NOSTORE ? '' : FREEMODES[m] ? ' · free' : hasModes() ? '' : ' · ' + FREELEVELS + ' free') + '</small></span></button>';
   });
   modal(h + '<button data-act="menu">Back</button></div>');
 }
 function levels() {
   var m = S ? S.mode : P.mode;
   var h = '<h2>' + MODES[m].name + ' levels</h2><div class="lgrid">';
-  for (var n = 1; n <= 100; n++) {
+  for (var n = 1; n <= maxLv(m); n++) {
     var s = P.sm[m][n] || 0;
     h += '<button class="lv' + (n === (S && !S.daily ? S.lv.n : -1) ? ' cur' : '') + '" data-act="go" data-n="' + n + '">' + n + '<i>' + (s ? '★'.repeat(s) : levelLocked(m, n) ? '🔒' : '·') + '</i></button>';
   }
@@ -1035,6 +1126,7 @@ function settings() {
     '<button data-act="restart">Restart this level</button>' +
     '<button data-act="tipson">Show first-level tips again</button>' +
     '<button data-act="reset">Erase my progress</button>' +
+    (window.KBug ? '<button data-act="bug">Report a problem</button>' : '') +
     '<a class="lnkbtn" href="' + SUPPORT_URL + '" target="_blank" rel="noopener">Help &amp; support</a><a class="lnkbtn" href="' + PRIVACY_URL + '" target="_blank" rel="noopener">Privacy policy</a>' +
     '<button data-act="menu">Back</button></div>');
 }
@@ -1177,23 +1269,26 @@ function act(a, el) {
   }
   else if (a === 'themereset') { P.theme = { bg: 'auto', color: 'auto', card: 'classic', season: 'none', hol: 'none', auto: true, pack: 'none' }; saveP(); applyTheme(); themes(); }
   else if (a === 'holauto') { P.theme.auto = P.theme.auto === false; saveP(); applyTheme(); themes(); }
-  else if (a === 'mode') { var m = el.getAttribute('data-m'); log('mode_switch', { to: m }); startLevel(P.curs[m] || 1, { mode: m }); }
-  else if (a === 'daily') { var dm = dailyMode(); startLevel(45, { daily: true, seed: +dstr().replace(/-/g, ''), cfg: DCFG, mode: dm }); }
+  else if (a === 'mode') { var m = el.getAttribute('data-m'); log('mode_switch', { to: m }); startLevel(P.curs[m] || 1, { mode: m, resume: true }); }
+  else if (a === 'daily') { var dm = dailyMode(); startLevel(45, { daily: true, seed: +dstr().replace(/-/g, ''), cfg: DCFG, mode: dm, resume: true }); }
   else if (a === 'coachoff') { P.coachDone = true; saveP(); S.bye = 0; render(); }
+  else if (a === 'credits') { window.KCredits.open('alikeberry'); }
+  else if (a === 'bug') { closeModal(); window.KBug.open(); }
   else if (a === 'tipson') { P.coachDone = false; saveP(); closeModal(); render(); }
   else if (a === 'fs') { P.fs = P.fs === 1 ? 1.15 : P.fs === 1.15 ? 1.3 : 1; saveP(); applyFs(); settings(); render(); }
   else if (a === 'snd') { P.sound = !P.sound; saveP(); settings(); }
-  else if (a === 'hidebible') { P.hideBible = !P.hideBible; saveP(); if (P.hideBible && S && S.mode === 'bible') { startLevel(P.curs.words || 1, { mode: 'words' }); } settings(); }
+  else if (a === 'hidebible') { P.hideBible = !P.hideBible; saveP(); if (P.hideBible && S && S.mode === 'bible') { startLevel(P.curs.words || 1, { mode: 'words', resume: true }); } settings(); }
   else if (a === 'groups') { P.showGroups = !showGroups(); saveP(); log('groups_switch', { on: P.showGroups ? 1 : 0 }); settings(); render(); }
   else if (a === 'zen') { P.zen = !P.zen; saveP(); settings(); render(); }
   else if (a === 'restart') { closeModal(); restartCur(); }
   else if (a === 'style') { P.style = P.style === 'grid' ? 'solitaire' : 'grid'; saveP(); log('style_switch', { to: P.style }); closeModal(); restartCur(); }
   else if (a === 'share') { shareResult(); }
-  else if (a === 'reset') { if (confirm('Erase all progress on this phone? Your purchases stay.')) { var keep = P.own; P = defaults(); P.own = keep || {}; ST = { ev: [] }; saveP(); store('dw_stats', ST); store('dw_cur', null); startLevel(1); welcome(); } }
+  else if (a === 'reset') { if (confirm('Erase all progress on this phone? Your purchases stay.')) { var keep = P.own; P = defaults(); P.own = keep || {}; ST = { ev: [] }; saveP(); store('dw_stats', ST); store('dw_cur', null); store('dw_boards', null); S = null; startLevel(1); welcome(); } }
   else if (a === 'fun') { log('fun', { v: el.getAttribute('data-v') }); el.parentNode.parentNode.innerHTML = '<p>Thank you!</p>'; }
   else if (a === 'copy') { var r = $('rep'); r.select(); try { document.execCommand('copy'); toast('Copied'); } catch (x) { } }
   else if (a === 'restore') restorePurchases();
   else if (a === 'remove') removeAds();
+  else if (a === 'shop') shop();
   else if (a === 'buy') buy(el.getAttribute('data-v'));
   else if (a === 'testbuy' && !STORE_LIVE) { var tb = el.getAttribute('data-v'); setOwned([tb]); bought(tb); }
 }
@@ -1208,18 +1303,29 @@ window.addEventListener('resize', render);
 function applyFs() { document.documentElement.style.setProperty('--fs', P.fs); }
 applyFs();
 P.theme = Object.assign({ bg: 'auto', color: 'auto', card: 'classic', season: 'none', hol: 'none', auto: true, pack: 'none' }, P.theme || {}); if (P.packSound === undefined) P.packSound = true; if (P.theme.season === 'holiday') P.theme.season = 'none';
-themeCheck(); applyTheme(); storeSync();
+themeCheck(); applyTheme();
+try { storeSync(); } catch (e) { } // a store problem must never stop the game from starting
+// shared Kelbra bug reporter (bugreport.js): sends only when the player taps Send
+try {
+  if (window.KBug) KBug.init({ game: 'Alikeberry', version: APP_VER,
+    where: function () { var h = document.querySelector('#modal.on h2'); return (h ? h.textContent + ' over ' : '') + (S ? MODES[S.mode].name + (S.daily ? ' daily' : ' level ' + S.lv.n) : 'start'); },
+    state: function () { return { prog: P, cur: store('dw_cur') }; } });
+} catch (e) { }
 
 // ---------- start ----------
+// put back the board you were on; if it cannot be read, start your own level again (never level 1)
 var cur = store('dw_cur');
-try {
-  if (cur && cur.cols && (cur.daily || !levelLocked(cur.mode || 'words', cur.n))) {
-    var lv = makeLevel(cur.n, cur.seed, cur.daily ? DCFG : null, cur.mode || 'words');
-    S = newState(lv, cur.daily); S.cols = cur.cols; S.slots = cur.slots; S.misses = cur.misses; S.moves = cur.moves; S.hints = cur.hints; S.t0 = cur.t0;
-    S.style = cur.style || 'solitaire'; if (cur.gorder) { S.gsel = cur.gsel || []; S.gfound = cur.gfound || []; S.gorder = cur.gorder; } S.doneOrder = cur.doneOrder || [];
-    render();
-  } else startLevel(P.curs[P.mode] || 1, { mode: P.mode });
-} catch (e) { store('dw_cur', null); P.mode = 'words'; startLevel(1); }
+try { if (cur && cur.cols && (cur.daily || !levelLocked(cur.mode || 'words', cur.n))) { loadBoard(cur); render(); } } catch (e) { S = null; }
+if (!S) {
+  try { startLevel(P.curs[P.mode] || 1, { mode: P.mode, resume: true }); }
+  catch (e) { P.mode = 'words'; startLevel(P.curs.words || 1, { mode: 'words' }); }
+}
+// leaving the app: save at once and stop the clock
+var awayT = 0;
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) { persistCur(); backupNow(); awayT = Date.now(); }
+  else if (awayT) { if (S && !S.won) S.t0 += Date.now() - awayT; awayT = 0; }
+});
 if (P.first) { P.first = false; saveP(); welcome(); }
 
 if (!STORE_LIVE) window.DW = {

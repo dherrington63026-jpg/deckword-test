@@ -5,7 +5,7 @@
 (function () {
   // LIVE = false shows Google's test ads (required while we build and test: tapping our own real ads breaks AdMob rules).
   // Switch to true only for the store release build.
-  var LIVE = false;
+  var LIVE = true;
   var UNITS = {
     android: { reward: 'ca-app-pub-5865120493583018/2309777523', between: 'ca-app-pub-5865120493583018/3385599205' },
     ios: { reward: 'ca-app-pub-5865120493583018/2072517531', between: 'ca-app-pub-5865120493583018/8683614180' }
