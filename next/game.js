@@ -332,6 +332,7 @@ function undo() {
   unlock();
   if (!hist.length || S.won) { toast('Nothing to undo'); return; }
   var o = JSON.parse(hist.pop()); S.cols = o.c; S.slots = o.s; S.moves = o.m; S.sel = null; S.hint = null;
+  S.doneOrder = S.doneOrder.filter(function (c) { return S.slots.some(function (x) { return x.done && x.cat === c; }); });
   log('undo'); persistCur(); sfx('tick'); render();
 }
 
@@ -378,7 +379,12 @@ function giveHint() {
   S.hints--; S.hint = r.h; log('hint', { n: S.lv.n }); toast(r.msg); render();
 }
 
+// the day a Daily deck belongs to (its seed is the date), so one finished after midnight counts for its own day
+function deckDay() { var s = String(S.lv.seed); return s.slice(0, 4) + '-' + s.slice(4, 6) + '-' + s.slice(6, 8); }
+function dayBefore(day) { var a = day.split('-'); return dstr(new Date(+a[0], +a[1] - 1, +a[2] - 1)); }
+function streakNow() { var t = dstr(); return P.streak.last === t || P.streak.last === dayBefore(t) ? P.streak.count : 0; }
 function win() {
+  var st = S;
   S.won = true; confetti(70);
   var secs = Math.round((Date.now() - S.t0) / 1000);
   var allowed = Math.ceil(S.lv.cards.length / 6);
@@ -386,17 +392,16 @@ function win() {
   S.stars = stars;
   var sm = P.sm[S.mode], key = String(S.lv.n);
   if (!S.daily) { sm[key] = Math.max(sm[key] || 0, stars); P.curs[S.mode] = nextUp(S.mode); ADS.sinceAd++; }
-  var today = dstr();
-  if (S.daily && P.daily.date !== today) {
-    P.daily = { date: today, stars: stars, mode: S.mode };
-    var ystr = dstr(new Date(Date.now() - 864e5));
-    P.streak.count = (P.streak.last === ystr) ? P.streak.count + 1 : 1; P.streak.last = today;
+  var day = S.daily ? deckDay() : '';
+  if (S.daily && day > (P.streak.last || '')) {
+    P.daily = { date: day, stars: stars, mode: S.mode };
+    P.streak.count = (P.streak.last === dayBefore(day)) ? P.streak.count + 1 : 1; P.streak.last = day;
   }
   saveP(); store('dw_cur', null);
   log('level_done', { style: S.style, n: S.lv.n, daily: S.daily, misses: S.misses, moves: S.moves, secs: secs, stars: stars, hints: 3 - S.hints });
   sfx('win');
   var done = totalDone();
-  setTimeout(function () { showWin(stars, secs, done); }, 600);
+  setTimeout(function () { if (S === st) showWin(stars, secs, done); }, 600);
 }
 
 // ---------- rendering ----------
@@ -419,7 +424,30 @@ function fitK(cw, grid) {
     var depth = 1; S.cols.forEach(function (c) { if (c.length > depth) depth = c.length; });
     base = (depth - 1) * s0 + h0; kmax = Math.min(2.4, (tall ? 1.9 : 1.5) * cw / h0);
   }
-  return Math.round(Math.max(1, Math.min(kmax, avail / base)) * 100) / 100;
+  if (avail < base) S.snug = true; // big level on a small screen: smaller group names, then smaller cards, so every card stays in view
+  return Math.round(Math.max(grid ? 0.5 : 0.6, Math.min(kmax, avail / base)) * 100) / 100;
+}
+// make any words that would be cut off at the side of a card or box small enough to fit
+function fitText() {
+  var todo = [], rg = document.createRange();
+  document.querySelectorAll('#cols .card, #slots .slot.empty').forEach(function (el) {
+    var t = el.querySelector('.n, .sh') || el, room = t === el ? el.clientWidth - 6 : Math.min(t.clientWidth, el.clientWidth - 6);
+    rg.selectNodeContents(t); var w = rg.getBoundingClientRect().width / (el.offsetWidth ? el.getBoundingClientRect().width / el.offsetWidth : 1);
+    if (room > 0 && w > room) todo.push([t, Math.floor(parseFloat(getComputedStyle(t).fontSize) * room / w * 10) / 10]);
+  });
+  todo.forEach(function (x) { x[0].style.fontSize = x[1] + 'px'; });
+  // two-line words on a covered card: both lines must fit in the strip that shows
+  document.querySelectorAll('#cols .card.two.locked').forEach(function (el) {
+    var nx = el.nextElementSibling; if (!nx) return;
+    rg.selectNodeContents(el); var have = nx.offsetTop - el.offsetTop - 5, need = rg.getBoundingClientRect().height;
+    if (have > 0 && need > have) { el.style.fontSize = Math.max(9, Math.floor(parseFloat(getComputedStyle(el).fontSize) * have / need * 10) / 10) + 'px'; el.style.lineHeight = 1.02; }
+  });
+  // picture cards: a smaller picture when its name would be cut off at the bottom
+  document.querySelectorAll('#cols .card.p.play, #cols .card.p.gcard').forEach(function (el) {
+    var n = el.querySelector('.n'), im = el.querySelector('img, svg'); if (!n || !im) return;
+    var a = el.getBoundingClientRect(), over = Math.max(n.getBoundingClientRect().bottom, im.getBoundingClientRect().bottom) - (a.bottom - 4), h = im.getBoundingClientRect().height;
+    if (over > 0.5 && h - over > 14) { var f = (h - over) / h; im.style.width = im.getBoundingClientRect().width * f + 'px'; im.style.height = h - over + 'px'; }
+  });
 }
 function cardEl(id, cls, w) {
   var wd = S.lv.cards[id].w, m = cmode(id), kind = MODES[m].kind;
@@ -483,6 +511,7 @@ function render() {
   var W = Math.min(window.innerWidth, 480) - 28;
   var nc = S.cols.length, gap = 9, cw = (W - gap * (nc - 1)) / nc;
   var h = S.hint, sid = selId(), co = coachInfo();
+  document.body.classList.toggle('snug', !!S.snug);
   if (S.style !== 'grid') applyK(fitK(cw, false));
   document.body.setAttribute('data-mode', S.mode);
   $('modeTag').textContent = S.daily ? 'Daily deck · ' + MODES[S.mode].name : MODES[S.mode].name;
@@ -532,8 +561,8 @@ function render() {
     if (Math.abs(dx) > 1 || Math.abs(dy) > 1) el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px)' }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' });
   });
   var k2 = fitK(cw, false);
-  if (Math.abs(k2 - K) > 0.03 && fitTries < 3) { fitTries++; applyK(k2); render(); return; }
-  fitTries = 0;
+  if ((Math.abs(k2 - K) > 0.03 || (S.snug && !document.body.classList.contains('snug'))) && fitTries < 4) { fitTries++; applyK(k2); render(); return; }
+  fitTries = 0; fitText();
   persistCur();
 }
 // a copy of the card flies into the group box
@@ -645,14 +674,15 @@ function renderGrid() {
   });
   $('cols').innerHTML = ch + '</div>';
   var k2 = fitK(cw, true);
-  if (Math.abs(k2 - K) > 0.03 && fitTries < 3) { fitTries++; applyK(k2); renderGrid(); return; }
-  fitTries = 0;
+  document.body.classList.toggle('snug', !!S.snug);
+  if (Math.abs(k2 - K) > 0.03 && fitTries < 4) { fitTries++; applyK(k2); renderGrid(); return; }
+  fitTries = 0; fitText();
 }
 function shareResult() {
   var sq = ['🟥', '🟩', '🟨', '🟦', '🟪'];
   var line = S.doneOrder.map(function (c) { return sq[c % 5]; }).join('');
-  var txt = 'Alikeberry · ' + MODES[S.mode].name + (S.daily ? ' · Daily ' + dstr() : ' · Level ' + S.lv.n) + '\n' +
-    (P.zen ? '' : '⭐'.repeat(S.stars || 1) + ' · ' + S.misses + ' miss' + (S.misses === 1 ? '' : 'es') + '\n') + line + '\n' + location.origin + location.pathname;
+  var txt = 'Alikeberry · ' + MODES[S.mode].name + (S.daily ? ' · Daily ' + deckDay() : ' · Level ' + S.lv.n) + '\n' +
+    (P.zen ? '' : '⭐'.repeat(S.stars || 1) + ' · ' + S.misses + ' miss' + (S.misses === 1 ? '' : 'es') + '\n') + line + '\n' + (NATIVE ? (window.Capacitor.getPlatform() === 'android' ? 'https://play.google.com/store/apps/details?id=com.kelbra.alikeberry' : 'https://games.kelbrasolutions.net/') : location.origin + location.pathname);
   log('share');
   if (navigator.share) { navigator.share({ text: txt }).catch(function () { }); return; }
   var ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select();
@@ -705,7 +735,7 @@ var STORE_LIVE = NATIVE;
 var NOSTORE = (NATIVE && !window.ABStore) || (!NATIVE && /[?&]nostore=1/.test(location.search)); // ?nostore=1 on the web test: store pictures of that version
 function maxLv(m) { return NOSTORE && !FREEMODES[m] && !hasModes() ? FREELEVELS : 100; }
 // the cloud build writes its build number into APP_BUILD (android-build.yml / ios-testflight.yml), so bug reports say which build
-var APP_BUILD = '__BUILD__', APP_VER = '1.0 (' + (/^\d+$/.test(APP_BUILD) ? APP_BUILD : NATIVE ? 'dev' : 'web') + ')';
+var APP_BUILD = '__BUILD__', APP_VER = '1.1 (' + (/^\d+$/.test(APP_BUILD) ? APP_BUILD : NATIVE ? 'dev' : 'web') + ')';
 var SUPPORT_URL = 'https://games.kelbrasolutions.net/alikeberry/support.html', PRIVACY_URL = 'https://games.kelbrasolutions.net/alikeberry/privacy.html';
 var SHOP = { prices: {}, busy: false, after: null };
 function owns(id) { return !!(P.own && P.own[id]); }
@@ -1071,9 +1101,9 @@ var MICON = {
   pics: '<span class="mi p"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3.5"/><circle cx="9" cy="10" r="2"/><path d="M3 17l5-5 4 4 3-3 6 6"/></svg></span>'
 };
 function menu() {
-  var st = P.streak, today = dstr(), dm = dailyMode(), cm = S ? S.mode : P.mode;
+  var today = dstr(), dm = dailyMode(), cm = S ? S.mode : P.mode;
   var dailyDone = P.daily.date === today;
-  var streak = (st.last === today || st.last === dstr(new Date(Date.now() - 864e5))) ? st.count : 0;
+  var streak = streakNow();
   modal('<h2>Alikeberry</h2><div class="grid1">' +
     '<button class="pri" data-act="resume">Back to the game</button>' +
     '<button class="mt" data-act="modes">' + MICON[cm] + '<span><b>Game mode</b><small>Playing: ' + MODES[cm].name + ' · tap to change</small></span></button>' +
@@ -1128,6 +1158,7 @@ function settings() {
     '<button data-act="reset">Erase my progress</button>' +
     (window.KBug ? '<button data-act="bug">Report a problem</button>' : '') +
     '<a class="lnkbtn" href="' + SUPPORT_URL + '" target="_blank" rel="noopener">Help &amp; support</a><a class="lnkbtn" href="' + PRIVACY_URL + '" target="_blank" rel="noopener">Privacy policy</a>' +
+    (window.KCredits ? '<button class="lnk" data-act="credits">Credits &amp; licences</button>' : '') +
     '<button data-act="menu">Back</button></div>');
 }
 function stats() {
@@ -1144,12 +1175,12 @@ function stats() {
     '\nDays played: ' + Object.keys(days).length + '\nAverage misses per puzzle: ' + avgM + '\nAverage seconds per puzzle: ' + avgS + '\nHints used: ' + cnt('hint') + '\nUndos: ' + cnt('undo') +
     '\nTapped "More hints / watch an ad": ' + cnt('adhint_tap') + '\nTapped "Remove ads": ' + cnt('removeads_tap') + '\nFun answers: ' + (fun.join(', ') || 'none') +
     '\nHighest level (per mode): ' + MORDER.map(function (m) { return Math.max.apply(null, [0].concat(Object.keys(P.sm[m]).map(Number))); }).join(' / ') +
-    '\nStreak: ' + P.streak.count + '\nMode switches: ' + cnt('mode_switch') + '\nThemes tried: ' + tried.length + ' (' + tried.filter(function (e) { return e.paid; }).map(function (e) { return e.k + ':' + e.v; }).join(', ') + ')\nShares: ' + cnt('share');
+    '\nStreak: ' + streakNow() + '\nMode switches: ' + cnt('mode_switch') + '\nThemes tried: ' + tried.length + ' (' + tried.filter(function (e) { return e.paid; }).map(function (e) { return e.k + ':' + e.v; }).join(', ') + ')\nShares: ' + cnt('share');
   function tile(big, small) { return '<div class="stile"><b>' + big + '</b><span>' + small + '</span></div>'; }
   var mx = Math.max(1, best[1]);
   var bars = per.filter(function (p) { return p[1] > 0; }).sort(function (x, y) { return y[1] - x[1]; }).slice(0, 5).map(function (p) { return '<div class="sbar"><span>' + MODES[p[0]].name + '</span><i><u style="width:' + Math.round(100 * p[1] / mx) + '%"></u></i><em>' + p[1] + '</em></div>'; }).join('');
   modal('<h2>My stats</h2><div class="stg">' + tile(doneAll.length, 'Puzzles solved') + tile(Object.keys(days).length, 'Days played') + tile(avgM, 'Misses per puzzle') + tile(avgS + 's', 'Average time') +
-    tile(P.streak.count, 'Daily streak') + tile(cnt('hint'), 'Hints used') + '</div>' + (bars ? '<div class="sbars"><h3>Your top modes</h3>' + bars + '</div>' : '') +
+    tile(streakNow(), 'Daily streak') + tile(cnt('hint'), 'Hints used') + '</div>' + (bars ? '<div class="sbars"><h3>Your top modes</h3>' + bars + '</div>' : '') +
     (NATIVE ? '<div class="row"><button class="pri" data-act="menu">Back</button></div>' : '<textarea id="rep" class="hid" readonly>' + esc(rep) + '</textarea><div class="row"><button class="pri" data-act="copy">Copy my stats</button><button data-act="menu">Back</button></div>'));
 }
 
@@ -1243,7 +1274,7 @@ function act(a, el) {
   unlock();
   var n = el && +el.getAttribute('data-n');
   if (a === 'menu') menu();
-  else if (a === 'resume') closeModal();
+  else if (a === 'resume') { if (S && S.won) startLevel(P.curs[P.mode] || 1, { mode: P.mode, resume: true }); else closeModal(); }
   else if (a === 'next') nextLevel();
   else if (a === 'watchhint') watchHint();
   else if (a === 'replay') restartCur();
